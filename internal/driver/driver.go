@@ -141,16 +141,23 @@ func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]mode
 		data[i] = make([]byte, it.size)
 	}
 
-	batches := splitBatches(items, pduOf(s.getS7Client(deviceName, protocols)), false)
-	for _, batch := range batches.multi {
-		dataItems := make([]gos7.S7DataItem, len(batch))
-		for k, i := range batch {
+	for _, b := range splitBatches(items, pduOf(s.getS7Client(deviceName, protocols)), false) {
+		if b.single {
+			i := b.items[0]
+			it := items[i]
+			errs[index[i]] = s.withClient(deviceName, protocols, func(c *S7Client) error {
+				return c.Client.AGReadDB(it.addr.DB, it.addr.Byte, it.size, data[i])
+			})
+			continue
+		}
+		dataItems := make([]gos7.S7DataItem, len(b.items))
+		for k, i := range b.items {
 			dataItems[k] = dataItem(items[i], data[i], false)
 		}
 		err := s.withClient(deviceName, protocols, func(c *S7Client) error {
 			return c.Client.AGReadMulti(dataItems, len(dataItems))
 		})
-		for k, i := range batch {
+		for k, i := range b.items {
 			switch {
 			case err != nil:
 				errs[index[i]] = err
@@ -158,12 +165,6 @@ func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]mode
 				errs[index[i]] = fmt.Errorf("%s", dataItems[k].Error)
 			}
 		}
-	}
-	for _, i := range batches.single {
-		it := items[i]
-		errs[index[i]] = s.withClient(deviceName, protocols, func(c *S7Client) error {
-			return c.Client.AGReadDB(it.addr.DB, it.addr.Byte, it.size, data[i])
-		})
 	}
 
 	var res []*sdkModel.CommandValue
@@ -218,10 +219,19 @@ func (s *Driver) HandleWriteCommands(deviceName string, protocols map[string]mod
 		data[i] = b
 	}
 
-	batches := splitBatches(planned, pduOf(s.getS7Client(deviceName, protocols)), true)
-	for _, batch := range batches.multi {
-		dataItems := make([]gos7.S7DataItem, len(batch))
-		for k, i := range batch {
+	for _, b := range splitBatches(planned, pduOf(s.getS7Client(deviceName, protocols)), true) {
+		if b.single {
+			i := b.items[0]
+			it := planned[i]
+			if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
+				return c.Client.AGWriteDB(it.addr.DB, it.addr.Byte, it.size, data[i])
+			}); err != nil {
+				return fmt.Errorf("writing %s failed: %w", reqs[index[i]].DeviceResourceName, err)
+			}
+			continue
+		}
+		dataItems := make([]gos7.S7DataItem, len(b.items))
+		for k, i := range b.items {
 			dataItems[k] = dataItem(planned[i], data[i], true)
 		}
 		if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
@@ -229,18 +239,10 @@ func (s *Driver) HandleWriteCommands(deviceName string, protocols map[string]mod
 		}); err != nil {
 			return err
 		}
-		for k, i := range batch {
+		for k, i := range b.items {
 			if e := dataItems[k].Error; e != "" {
 				return fmt.Errorf("writing %s failed: %s", reqs[index[i]].DeviceResourceName, e)
 			}
-		}
-	}
-	for _, i := range batches.single {
-		it := planned[i]
-		if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
-			return c.Client.AGWriteDB(it.addr.DB, it.addr.Byte, it.size, data[i])
-		}); err != nil {
-			return fmt.Errorf("writing %s failed: %w", reqs[index[i]].DeviceResourceName, err)
 		}
 	}
 	return nil

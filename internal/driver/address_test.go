@@ -210,9 +210,14 @@ func TestSplitBatches(t *testing.T) {
 	items = append(items, mustPlan(t, "DB700.DBB0.400", common.ValueTypeBinary))
 
 	for _, write := range []bool{false, true} {
-		p := splitBatches(items, 240, write)
 		seen := map[int]bool{}
-		for _, b := range p.multi {
+		var single []int
+		for _, batch := range splitBatches(items, 240, write) {
+			b := batch.items
+			if batch.single {
+				single = append(single, b...)
+				continue
+			}
 			if len(b) > maxItems {
 				t.Errorf("write=%v: batch of %d items", write, len(b))
 			}
@@ -228,14 +233,14 @@ func TestSplitBatches(t *testing.T) {
 				t.Errorf("write=%v: batch %v exceeds the PDU (request %d, reply %d)", write, b, req, resp)
 			}
 		}
-		if !reflect.DeepEqual(p.single, []int{48}) {
-			t.Errorf("write=%v: single %v, want the 400-byte item", write, p.single)
+		if !reflect.DeepEqual(single, []int{48}) {
+			t.Errorf("write=%v: single %v, want the 400-byte item", write, single)
 		}
 		if len(seen) != 48 {
 			t.Errorf("write=%v: %d items in multi batches, want 48", write, len(seen))
 		}
 	}
-	if p := splitBatches(items[:40], 960, false); len(p.multi) != 3 {
-		t.Errorf("40 bits at PDU 960: %d batches, want 3 (16 items each)", len(p.multi))
+	if p := splitBatches(items[:40], 960, false); len(p) != 3 {
+		t.Errorf("40 bits at PDU 960: %d batches, want 3 (16 items each)", len(p))
 	}
 }
