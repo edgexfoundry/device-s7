@@ -73,8 +73,10 @@ func (s *Driver) withClient(deviceName string, protocols map[string]models.Proto
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		c := s.getS7Client(deviceName, protocols)
-		if err = op(c); err == nil {
-			return nil
+		if err = c.connErr; err == nil {
+			if err = op(c); err == nil {
+				return nil
+			}
 		}
 		s.lc.Errorf("S7 request to %s failed: %s, reconnecting...", deviceName, err)
 		s.mu.Lock()
@@ -390,7 +392,7 @@ func (s *Driver) NewS7Client(deviceName string, protocol map[string]models.Proto
 	err := handler.Connect()
 	if err != nil {
 		s.lc.Errorf("Can't handler S7 Connect: %s, error: %s", deviceName, err)
-		// return nil
+		err = fmt.Errorf("not connected: %w", err)
 	}
 
 	s7client := gos7.NewClient(handler)
@@ -398,6 +400,7 @@ func (s *Driver) NewS7Client(deviceName string, protocol map[string]models.Proto
 		DeviceName: deviceName,
 		Client:     s7client,
 		Handler:    handler,
+		connErr:    err,
 	}
 	return client
 

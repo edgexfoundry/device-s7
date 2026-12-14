@@ -31,4 +31,7 @@ type S7Client struct {
 	Client     gos7.Client
 	// Handler holds the PDU length negotiated on connect.
 	Handler *gos7.TCPClientHandler
+	// connErr is why the connection failed. Such a client must not be used: gos7 sizes requests by
+	// the negotiated PDU length, which is 0 then, and panics on a large write.
+	connErr error
 }
