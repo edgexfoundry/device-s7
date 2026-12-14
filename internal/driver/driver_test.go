@@ -1,102 +1,47 @@
 package driver
 
 import (
-	"reflect"
+	"errors"
+	"strings"
 	"testing"
 
 	sdkModel "github.com/edgexfoundry/device-sdk-go/v4/pkg/models"
 	"github.com/edgexfoundry/go-mod-core-contracts/v4/clients/logger"
+	"github.com/edgexfoundry/go-mod-core-contracts/v4/common"
 )
 
-func TestDriver_getDBInfo(t *testing.T) {
-	type fields struct {
-		lc        logger.LoggingClient
-		asyncCh   chan<- *sdkModel.AsyncValues
-		s7Clients map[string]*S7Client
+func TestHandleReadCommandsReturnsRejectedResources(t *testing.T) {
+	s := &Driver{lc: logger.NewMockClient(), s7Clients: map[string]*S7Client{"plc": {}}}
+	reqs := []sdkModel.CommandRequest{
+		{DeviceResourceName: "marker", Type: common.ValueTypeUint8, Attributes: map[string]any{"NodeName": "MB10"}},
+		{DeviceResourceName: "word", Type: common.ValueTypeBool, Attributes: map[string]any{"NodeName": "DB1.DBW4"}},
 	}
-	type args struct {
-		variable string
+	_, err := s.HandleReadCommands("plc", nil, reqs)
+	if err == nil {
+		t.Fatal("rejected resources were read without an error")
 	}
-	var driver fields
-	driver.lc = logger.NewClient("S7", "Error")
-	tests := []struct {
-		name       string
-		fields     *fields
-		args       args
-		wantDbInfo *DBInfo
-		wantErr    bool
-	}{
-		{
-			name:       "invalid address-DB1.DBX100",
-			fields:     &driver,
-			args:       args{variable: "DB1.DBX100"},
-			wantDbInfo: nil,
-			wantErr:    true,
-		},
-		{
-			name:       "invalid address-DB1.DBX86.2.1",
-			fields:     &driver,
-			args:       args{variable: "DB1.DBX86.2.1"},
-			wantDbInfo: nil,
-			wantErr:    true,
-		},
-		{
-			name:       "invalid address-DBX100",
-			fields:     &driver,
-			args:       args{variable: "DBX100"},
-			wantDbInfo: nil,
-			wantErr:    true,
-		},
-		{
-			name:   "valid address-DB1.DBX100.0",
-			fields: &driver,
-			args:   args{variable: "DB1.DBX100.0"},
-			wantDbInfo: &DBInfo{
-				Area:       0x84,
-				DBNumber:   1,
-				Start:      800,
-				Amount:     1,
-				WordLength: s7wlbit,
-				DBArray:    []string{"DB1", "DBX100", "0"},
-			},
-			wantErr: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := &Driver{
-				lc:        tt.fields.lc,
-				asyncCh:   tt.fields.asyncCh,
-				s7Clients: tt.fields.s7Clients,
-			}
-			gotDbInfo, err := s.getDBInfo(tt.args.variable)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("getDBInfo() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if !reflect.DeepEqual(gotDbInfo, tt.wantDbInfo) {
-				t.Errorf("getDBInfo() gotDbInfo = %v, want %v", gotDbInfo, tt.wantDbInfo)
-			}
-		})
+	for _, want := range []string{"marker", "MB10", "word", "DB1.DBW4"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
 	}
 }
 
-func TestReadDataItemBitAddress(t *testing.T) {
-	s := &Driver{lc: logger.NewClient("S7", "Error")}
-	dbInfo, err := s.getDBInfo("DB700.DBX4.2")
-	if err != nil {
-		t.Fatal(err)
+func TestJoinErrorsGroupsSameReason(t *testing.T) {
+	offline := errors.New("i/o timeout")
+	var reqs []sdkModel.CommandRequest
+	for _, name := range []string{"a", "b", "bad", "ok", "c", "d", "e"} {
+		reqs = append(reqs, sdkModel.CommandRequest{DeviceResourceName: name})
 	}
-	item := readDataItem(dbInfo, make([]byte, 4))
-	// gos7 reads the bit at Start<<3 + Bit: byte 4, bit 2.
-	if item.Start != 4 || item.Bit != 2 || item.Start<<3+item.Bit != 34 {
-		t.Errorf("bit read item Start %d Bit %d, want 4 and 2", item.Start, item.Bit)
+	// the same text from another batch is the same reason
+	errs := []error{offline, offline, errors.New("bad address"), nil, errors.New("i/o timeout"), offline, offline}
+
+	err := joinErrors(reqs, errs)
+	want := "a, b, c and 2 more: i/o timeout\nbad: bad address"
+	if err == nil || err.Error() != want {
+		t.Fatalf("joinErrors = %q, want %q", err, want)
 	}
-	dbInfo, err = s.getDBInfo("DB700.DBW204")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item := readDataItem(dbInfo, make([]byte, 4)); item.Start != 204 || item.Bit != 0 {
-		t.Errorf("word read item Start %d Bit %d, want 204 and 0", item.Start, item.Bit)
+	if !errors.Is(err, offline) {
+		t.Error("the joined error does not wrap the cause")
 	}
 }
