@@ -73,8 +73,10 @@ func (s *Driver) withClient(deviceName string, protocols map[string]models.Proto
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		c := s.getS7Client(deviceName, protocols)
-		if err = op(c); err == nil {
-			return nil
+		if err = c.connErr; err == nil {
+			if err = op(c); err == nil {
+				return nil
+			}
 		}
 		s.lc.Errorf("S7 request to %s failed: %s, reconnecting...", deviceName, err)
 		s.mu.Lock()
@@ -141,16 +143,23 @@ func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]mode
 		data[i] = make([]byte, it.size)
 	}
 
-	batches := splitBatches(items, pduOf(s.getS7Client(deviceName, protocols)), false)
-	for _, batch := range batches.multi {
-		dataItems := make([]gos7.S7DataItem, len(batch))
-		for k, i := range batch {
+	for _, b := range splitBatches(items, pduOf(s.getS7Client(deviceName, protocols)), false) {
+		if b.single {
+			i := b.items[0]
+			it := items[i]
+			errs[index[i]] = s.withClient(deviceName, protocols, func(c *S7Client) error {
+				return c.Client.AGReadDB(it.addr.DB, it.addr.Byte, it.size, data[i])
+			})
+			continue
+		}
+		dataItems := make([]gos7.S7DataItem, len(b.items))
+		for k, i := range b.items {
 			dataItems[k] = dataItem(items[i], data[i], false)
 		}
 		err := s.withClient(deviceName, protocols, func(c *S7Client) error {
 			return c.Client.AGReadMulti(dataItems, len(dataItems))
 		})
-		for k, i := range batch {
+		for k, i := range b.items {
 			switch {
 			case err != nil:
 				errs[index[i]] = err
@@ -158,12 +167,6 @@ func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]mode
 				errs[index[i]] = fmt.Errorf("%s", dataItems[k].Error)
 			}
 		}
-	}
-	for _, i := range batches.single {
-		it := items[i]
-		errs[index[i]] = s.withClient(deviceName, protocols, func(c *S7Client) error {
-			return c.Client.AGReadDB(it.addr.DB, it.addr.Byte, it.size, data[i])
-		})
 	}
 
 	var res []*sdkModel.CommandValue
@@ -218,10 +221,19 @@ func (s *Driver) HandleWriteCommands(deviceName string, protocols map[string]mod
 		data[i] = b
 	}
 
-	batches := splitBatches(planned, pduOf(s.getS7Client(deviceName, protocols)), true)
-	for _, batch := range batches.multi {
-		dataItems := make([]gos7.S7DataItem, len(batch))
-		for k, i := range batch {
+	for _, b := range splitBatches(planned, pduOf(s.getS7Client(deviceName, protocols)), true) {
+		if b.single {
+			i := b.items[0]
+			it := planned[i]
+			if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
+				return c.Client.AGWriteDB(it.addr.DB, it.addr.Byte, it.size, data[i])
+			}); err != nil {
+				return fmt.Errorf("writing %s failed: %w", reqs[index[i]].DeviceResourceName, err)
+			}
+			continue
+		}
+		dataItems := make([]gos7.S7DataItem, len(b.items))
+		for k, i := range b.items {
 			dataItems[k] = dataItem(planned[i], data[i], true)
 		}
 		if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
@@ -229,18 +241,10 @@ func (s *Driver) HandleWriteCommands(deviceName string, protocols map[string]mod
 		}); err != nil {
 			return err
 		}
-		for k, i := range batch {
+		for k, i := range b.items {
 			if e := dataItems[k].Error; e != "" {
 				return fmt.Errorf("writing %s failed: %s", reqs[index[i]].DeviceResourceName, e)
 			}
-		}
-	}
-	for _, i := range batches.single {
-		it := planned[i]
-		if err := s.withClient(deviceName, protocols, func(c *S7Client) error {
-			return c.Client.AGWriteDB(it.addr.DB, it.addr.Byte, it.size, data[i])
-		}); err != nil {
-			return fmt.Errorf("writing %s failed: %w", reqs[index[i]].DeviceResourceName, err)
 		}
 	}
 	return nil
@@ -388,7 +392,7 @@ func (s *Driver) NewS7Client(deviceName string, protocol map[string]models.Proto
 	err := handler.Connect()
 	if err != nil {
 		s.lc.Errorf("Can't handler S7 Connect: %s, error: %s", deviceName, err)
-		// return nil
+		err = fmt.Errorf("not connected: %w", err)
 	}
 
 	s7client := gos7.NewClient(handler)
@@ -396,6 +400,7 @@ func (s *Driver) NewS7Client(deviceName string, protocol map[string]models.Proto
 		DeviceName: deviceName,
 		Client:     s7client,
 		Handler:    handler,
+		connErr:    err,
 	}
 	return client
 
