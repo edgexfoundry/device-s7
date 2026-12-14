@@ -9,7 +9,9 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +102,35 @@ func (s *Driver) planRequests(reqs []sdkModel.CommandRequest) ([]item, []int, []
 	return items, index, errs
 }
 
+// maxNamedResources limits how many resources joinErrors names for one error.
+const maxNamedResources = 3
+
+// joinErrors joins the errors of the failed requests with the names of their resources. Resources
+// that failed for the same reason share one error, so an unreachable PLC is not reported for each.
+func joinErrors(reqs []sdkModel.CommandRequest, errs []error) error {
+	var distinct []error
+	names := make(map[string][]string) // resource names by error text
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		text := err.Error()
+		if _, ok := names[text]; !ok {
+			distinct = append(distinct, err)
+		}
+		names[text] = append(names[text], reqs[i].DeviceResourceName)
+	}
+	for i, err := range distinct {
+		failed := names[err.Error()]
+		list := strings.Join(failed[:min(len(failed), maxNamedResources)], ", ")
+		if more := len(failed) - maxNamedResources; more > 0 {
+			list += fmt.Sprintf(" and %d more", more)
+		}
+		distinct[i] = fmt.Errorf("%s: %w", list, err)
+	}
+	return errors.Join(distinct...)
+}
+
 // HandleReadCommands triggers a protocol Read operation for the specified device.
 func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]models.ProtocolProperties, reqs []sdkModel.CommandRequest) ([]*sdkModel.CommandValue, error) {
 	s.lc.Debugf("Driver.HandleReadCommands: protocols: %v, resource: %v, attributes: %v", protocols, reqs[0].DeviceResourceName, reqs[0].Attributes)
@@ -145,18 +176,20 @@ func (s *Driver) HandleReadCommands(deviceName string, protocols map[string]mode
 		value, err := decode(it, data[i])
 		if err != nil {
 			s.lc.Errorf("decoding %s failed: %s", req.DeviceResourceName, err)
+			errs[index[i]] = err
 			continue
 		}
 		cv, err := sdkModel.NewCommandValue(req.DeviceResourceName, req.Type, value)
 		if err != nil {
 			s.lc.Errorf("reading %s: %s", req.DeviceResourceName, err)
+			errs[index[i]] = err
 			continue
 		}
 		cv.Origin = time.Now().UnixNano()
 		res = append(res, cv)
 	}
 	if len(res) == 0 {
-		return nil, fmt.Errorf("read of %d resources from %s failed", len(reqs), deviceName)
+		return nil, fmt.Errorf("read of %d resources from %s failed: %w", len(reqs), deviceName, joinErrors(reqs, errs))
 	}
 	s.lc.Debugf("CommandValues: %s", res)
 	return res, nil
